@@ -316,7 +316,32 @@ export function completionDelay(request) {
   }
 }
 
-export function complete(messages, toolDefinitions) {
+// §11 (vizier spec 092): what the request asked the model for, as it was sent.
+function whichModel(request) {
+  return `model=${request.model} effort=${request.reasoning_effort ?? 'default'}`;
+}
+
+// §11: the reasoning of every earlier assistant message the request carries, one per line.
+function whatReasoning(messages) {
+  const lines = messages
+    .filter((message) => message?.role === 'assistant' && typeof message.reasoning_content === 'string')
+    .map((message) => message.reasoning_content);
+  return lines.length ? lines.join('\n') : '(none)';
+}
+
+// §11: `reason <text>`, alone or above a tool request, answers with that text as its reasoning.
+function reasonedReply(text, tools) {
+  const match = /^reason[ \t]+([^\r\n]+)(?:\r?\n([\s\S]*))?$/iu.exec(text);
+  if (!match) return null;
+  const reasoning = { reasoning_content: match[1].trim() };
+  const request = match[2]?.trim();
+  if (!request) return { role: 'assistant', content: 'ok', ...reasoning };
+  const parsed = parseToolCommand(request, tools);
+  if (parsed.toolCall) return { role: 'assistant', content: parsed.say, tool_calls: [parsed.toolCall], ...reasoning };
+  return { role: 'assistant', content: parsed.content, ...reasoning };
+}
+
+export function complete(messages, toolDefinitions, request = {}) {
   const tools = (toolDefinitions ?? []).filter((tool) => tool?.type === 'function' && typeof tool.function?.name === 'string')
     .map((tool) => ({ name: tool.function.name, description: tool.function.description ?? '', parameters: tool.function.parameters ?? {} }));
   const learning = learningRequest(messages);
@@ -332,6 +357,10 @@ export function complete(messages, toolDefinitions) {
   if (text.toLowerCase() === 'context') return { role: 'assistant', content: contextText(userMessage) };
   if (text.toLowerCase() === 'sender') return { role: 'assistant', content: senderText(userMessage) };
   if (text.toLowerCase() === 'pruned') return { role: 'assistant', content: prunedText(messages) };
+  if (text.toLowerCase() === 'which-model') return { role: 'assistant', content: whichModel(request) };
+  if (text.toLowerCase() === 'what-reasoning') return { role: 'assistant', content: whatReasoning(messages) };
+  const reasoned = reasonedReply(text, tools);
+  if (reasoned) return reasoned;
   const exactTool = tools.find((tool) => tool.name === text);
   if (exactTool) return { role: 'assistant', content: toolSample(exactTool) };
   if (text.startsWith('{')) {
@@ -343,7 +372,7 @@ export function complete(messages, toolDefinitions) {
 }
 
 export function completionResponse(request) {
-  const message = complete(request.messages, request.tools);
+  const message = complete(request.messages, request.tools, request);
   const hasToolCall = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
   return {
     id: `chatcmpl-dummyplug-${randomUUID()}`,
@@ -365,6 +394,7 @@ export function streamChunks(completion, includeUsage = false) {
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   });
   const chunks = [wrap({ role: 'assistant' })];
+  if (typeof choice.message.reasoning_content === 'string') chunks.push(wrap({ reasoning_content: choice.message.reasoning_content }));
   if (typeof choice.message.content === 'string') chunks.push(wrap({ content: choice.message.content }));
   for (const [index, call] of (choice.message.tool_calls ?? []).entries()) {
     chunks.push(wrap({ tool_calls: [{ index, id: call.id, type: call.type, function: call.function }] }));
