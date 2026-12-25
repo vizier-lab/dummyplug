@@ -257,26 +257,95 @@ function midTurnText(messages) {
   return `**Read mid-turn**:\n${lines.join('\n')}`;
 }
 
+// §10 (vizier spec 085): a reflection or a dream, told by the heading of its instruction, is
+// answered from the newest fenced block of its name anywhere before the instruction.
+const LEARNING_BLOCKS = new Map([['# Reflection', 'on_reflection'], ['# Dream', 'on_dream']]);
+const NOTHING_LEARNED = 'Nothing to record.';
+
+function learningRequest(messages) {
+  let index = messages.length - 1;
+  while (index >= 0 && messages[index]?.role !== 'user') index -= 1;
+  if (index < 0) return null;
+  const name = LEARNING_BLOCKS.get(commandText(messages[index]).split('\n', 1)[0].trim());
+  if (!name) return null;
+  const fence = new RegExp(`\`\`\`${name}[ \\t]*\\r?\\n([\\s\\S]*?)\`\`\``, 'gu');
+  let block = null;
+  for (const message of messages.slice(0, index)) {
+    for (const match of textContent(message?.content).matchAll(fence)) block = match[1].trim();
+  }
+  return { block };
+}
+
+function learningFields(block) {
+  try {
+    const parsed = JSON.parse(block ?? '');
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function learningReply({ block }, messages, tools) {
+  const { tool, say } = learningFields(block);
+  const final = typeof say === 'string' ? say : NOTHING_LEARNED;
+  // After the tool ran, and without one to run, `say` is the whole answer.
+  if (lastToolResults(messages) !== null || block === null) return { role: 'assistant', content: final };
+  if (tool === undefined && typeof say === 'string') return { role: 'assistant', content: say };
+  const parsed = parseToolCommand(block, tools);
+  if (parsed.toolCall) return { role: 'assistant', content: null, tool_calls: [parsed.toolCall] };
+  return { role: 'assistant', content: parsed.content };
+}
+
 // How long to wait before answering this request (§3 `delay_ms`): only when the request's newest
-// message is the person's run request, never while tool results are being answered.
+// message is the person's run request, never while tool results are being answered. A learning
+// pass has `say_delay_ms` for that second answer.
 export function completionDelay(request) {
   const messages = request?.messages ?? [];
-  if (lastToolResults(messages) !== null || midTurnText(messages) !== null) return 0;
-  const text = commandText(messages.at(-1));
+  const learning = learningRequest(messages);
+  const answering = lastToolResults(messages) !== null;
+  if (!learning && (answering || midTurnText(messages) !== null)) return 0;
+  const text = learning ? learning.block ?? '' : commandText(messages.at(-1));
   if (!text.startsWith('{')) return 0;
   try {
     const parsed = JSON.parse(text);
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return 0;
-    const delay = delayOf(parsed);
+    const delay = delayOf(answering ? { delay_ms: parsed.say_delay_ms } : parsed);
     return delay.ok ? delay.delayMs : 0;
   } catch {
     return 0;
   }
 }
 
-export function complete(messages, toolDefinitions) {
+// §11 (vizier spec 092): what the request asked the model for, as it was sent.
+function whichModel(request) {
+  return `model=${request.model} effort=${request.reasoning_effort ?? 'default'}`;
+}
+
+// §11: the reasoning of every earlier assistant message the request carries, one per line.
+function whatReasoning(messages) {
+  const lines = messages
+    .filter((message) => message?.role === 'assistant' && typeof message.reasoning_content === 'string')
+    .map((message) => message.reasoning_content);
+  return lines.length ? lines.join('\n') : '(none)';
+}
+
+// §11: `reason <text>`, alone or above a tool request, answers with that text as its reasoning.
+function reasonedReply(text, tools) {
+  const match = /^reason[ \t]+([^\r\n]+)(?:\r?\n([\s\S]*))?$/iu.exec(text);
+  if (!match) return null;
+  const reasoning = { reasoning_content: match[1].trim() };
+  const request = match[2]?.trim();
+  if (!request) return { role: 'assistant', content: 'ok', ...reasoning };
+  const parsed = parseToolCommand(request, tools);
+  if (parsed.toolCall) return { role: 'assistant', content: parsed.say, tool_calls: [parsed.toolCall], ...reasoning };
+  return { role: 'assistant', content: parsed.content, ...reasoning };
+}
+
+export function complete(messages, toolDefinitions, request = {}) {
   const tools = (toolDefinitions ?? []).filter((tool) => tool?.type === 'function' && typeof tool.function?.name === 'string')
     .map((tool) => ({ name: tool.function.name, description: tool.function.description ?? '', parameters: tool.function.parameters ?? {} }));
+  const learning = learningRequest(messages);
+  if (learning) return learningReply(learning, messages, tools);
   const results = lastToolResults(messages);
   if (results !== null) return { role: 'assistant', content: results };
   const read = midTurnText(messages);
@@ -288,6 +357,10 @@ export function complete(messages, toolDefinitions) {
   if (text.toLowerCase() === 'context') return { role: 'assistant', content: contextText(userMessage) };
   if (text.toLowerCase() === 'sender') return { role: 'assistant', content: senderText(userMessage) };
   if (text.toLowerCase() === 'pruned') return { role: 'assistant', content: prunedText(messages) };
+  if (text.toLowerCase() === 'which-model') return { role: 'assistant', content: whichModel(request) };
+  if (text.toLowerCase() === 'what-reasoning') return { role: 'assistant', content: whatReasoning(messages) };
+  const reasoned = reasonedReply(text, tools);
+  if (reasoned) return reasoned;
   const exactTool = tools.find((tool) => tool.name === text);
   if (exactTool) return { role: 'assistant', content: toolSample(exactTool) };
   if (text.startsWith('{')) {
@@ -299,7 +372,7 @@ export function complete(messages, toolDefinitions) {
 }
 
 export function completionResponse(request) {
-  const message = complete(request.messages, request.tools);
+  const message = complete(request.messages, request.tools, request);
   const hasToolCall = Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
   return {
     id: `chatcmpl-dummyplug-${randomUUID()}`,
@@ -321,6 +394,7 @@ export function streamChunks(completion, includeUsage = false) {
     choices: [{ index: 0, delta, finish_reason: finishReason }],
   });
   const chunks = [wrap({ role: 'assistant' })];
+  if (typeof choice.message.reasoning_content === 'string') chunks.push(wrap({ reasoning_content: choice.message.reasoning_content }));
   if (typeof choice.message.content === 'string') chunks.push(wrap({ content: choice.message.content }));
   for (const [index, call] of (choice.message.tool_calls ?? []).entries()) {
     chunks.push(wrap({ tool_calls: [{ index, id: call.id, type: call.type, function: call.function }] }));
