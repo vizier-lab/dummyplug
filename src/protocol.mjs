@@ -148,6 +148,17 @@ function lorem() {
   return paragraphs.join('\n\n');
 }
 
+// A tool request with `quiet`: its results are answered with no text at all.
+function askedQuiet(messages) {
+  const text = commandText([...messages].reverse().find((message) => message?.role === 'user'));
+  if (!text.startsWith('{')) return false;
+  try {
+    return JSON.parse(text)?.quiet === true;
+  } catch {
+    return false;
+  }
+}
+
 function lastToolResults(messages) {
   let start = messages.length;
   while (start > 0 && messages[start - 1]?.role === 'tool') start -= 1;
@@ -214,6 +225,7 @@ function parseToolCommand(text, tools) {
   const delay = delayOf(parsed);
   if (!delay.ok) return invalid(`delay_ms must be an integer from 0 to ${MAX_DELAY_MS}`);
   if (Object.hasOwn(parsed, 'say') && typeof parsed.say !== 'string') return invalid('`say` must be a string');
+  if (Object.hasOwn(parsed, 'quiet') && typeof parsed.quiet !== 'boolean') return invalid('`quiet` must be a boolean');
   // With a delay and no tool: a final answer after the wait, so a busy turn with no round boundary.
   if (!Object.hasOwn(parsed, 'tool') && Object.hasOwn(parsed, 'delay_ms')) {
     return { content: parsed.say ?? '', delayMs: delay.delayMs };
@@ -347,7 +359,7 @@ export function complete(messages, toolDefinitions, request = {}) {
   const learning = learningRequest(messages);
   if (learning) return learningReply(learning, messages, tools);
   const results = lastToolResults(messages);
-  if (results !== null) return { role: 'assistant', content: results };
+  if (results !== null) return { role: 'assistant', content: askedQuiet(messages) ? '' : results };
   const read = midTurnText(messages);
   if (read !== null) return { role: 'assistant', content: read };
 
